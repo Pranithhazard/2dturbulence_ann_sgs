@@ -1,0 +1,8 @@
+ipykernel==6.30.1
+matplotlib==3.10.6
+matplotlib-inline==0.1.7
+numpy==2.3.3
+torch==2.7.1
+torchaudio==2.7.1
+torchvision==0.22.0
+torchvision-extra-decoders==0.0.2
