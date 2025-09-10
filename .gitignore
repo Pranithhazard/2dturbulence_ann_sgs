@@ -1,0 +1,11 @@
+# PyCharm
+.idea/
+# Python
+__pycache__/ *.pyc .venv/
+# Jupyter
+.ipynb_checkpoints/
+# Data & outputs
+data/*
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+artifacts/
