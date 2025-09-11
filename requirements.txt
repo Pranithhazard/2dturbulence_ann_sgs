@@ -8,7 +8,7 @@ torchvision==0.22.0
 torchvision-extra-decoders==0.0.2
 
 
-### jupytext pairing script #####
+###### jupytext pairing script #####
 #root of project
 #printf 'formats = "ipynb,py:percent"\n' > .jupytext.toml
 #jupytext --sync notebooks/sgs_ann_exp.ipynb
