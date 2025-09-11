@@ -1,0 +1,2 @@
+# minimal
+__all__ = []
