@@ -1,0 +1,28 @@
+# Training Configuration
+# Lines starting with # are comments
+
+# Task selection
+task = fw16_2B
+
+# Training hyperparameters
+epochs = 10
+batch_size = 256
+learning_rate = 0.001
+neurons = 50
+patience = 20
+
+# Data parameters
+val_split = 0.1
+normalize = True
+seed = 42
+
+# Hardware
+device = auto
+
+# Visualization: 'simple' or 'detailed' or 'ascii'
+arch_style = ascii
+
+# Paths (optional)
+data_dir = data/raw
+save_dir = saved_models
+log_dir = logs
