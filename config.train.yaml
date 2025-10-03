@@ -1,9 +1,0 @@
-task: "fw16_2A"
-device_force: "cpu"
-normalize: true
-batch_size: 256
-epochs: 100
-lr: 0.001
-patience: 20
-clip_grad: null
-neurons: 50

@@ -1,90 +1,290 @@
-from __future__ import annotations
+"""
+Train SGS models using either command-line args OR config file.
+
+Usage:
+    # Use config file
+    python train.py --config config/training_config.txt
+
+    # Use command line (overrides config)
+    python train.py --task fw16_2B --epochs 100
+
+    # Mix both (CLI overrides config file values)
+    python train.py --config config/training_config.txt --epochs 200
+"""
 from pathlib import Path
-import argparse, numpy as np, torch
+import argparse
+import torch
 from torch import nn
+from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 
-from config import TrainConfig
-from datasets import get_task_data, prepare_xy
-from models import create_model_2lay_sig_torch, create_model_2lay_source_torch
-from utils import set_seed, select_device, ensure_dirs, make_loaders, model_info, save_model
+from sgs_models import (
+    load_task_data,
+    prepare_datasets,
+    SGSModel,
+    get_device,
+    set_seed,
+    print_model_architecture
+)
 
-def cfg_from_yaml(path: str | None) -> TrainConfig:
-    if not path:
-        return TrainConfig()
-    import yaml
-    data = yaml.safe_load(open(path))
-    return TrainConfig(**data)
+def load_config(config_path: str = None) -> dict:
+    """
+    Load configuration from file.
+    Returns dict with default values if no config file provided.
+    """
+    defaults = {
+        'task': 'fw16_2B',
+        'epochs': 100,
+        'batch_size': 256,
+        'learning_rate': 0.001,
+        'neurons': 50,
+        'patience': 20,
+        'val_split': 0.1,
+        'normalize': True,
+        'seed': 42,
+        'device': 'auto',
+        'data_dir': 'data/raw',
+        'save_dir': 'saved_models',
+        'log_dir': 'logs',
+        'arch_style': 'ascii'
+    }
 
-def train_model(model: nn.Module, train_loader, val_loader, *, epochs:int, lr:float,
-                patience:int, clip_grad:float|None, log_dir:Path, device:torch.device,
-                batch_size:int, normalize:bool):
-    crit = nn.MSELoss()
-    opt  = torch.optim.Adam(model.parameters(), lr=lr, betas=(0.9,0.999))
+    if config_path and Path(config_path).exists():
+        config = {}
+        with open(config_path, 'r') as f:
+            for line in f:
+                line = line.strip()
+                # Skip empty lines and comments
+                if not line or line.startswith('#'):
+                    continue
+                # Parse key = value
+                if '=' in line:
+                    key, value = line.split('=', 1)
+                    key = key.strip()
+                    value = value.strip()
+                    # Remove inline comments
+                    if '#' in value:
+                        value = value.split('#')[0].strip()
+                    # Type conversion
+                    config[key] = parse_value(value)
+        # Merge with defaults
+        defaults.update(config)
+
+    return defaults
+
+def parse_value(value: str):
+    """Convert string value to appropriate type."""
+    value = value.strip()
+
+    # Boolean
+    if value.lower() in ('true', 'yes', '1'):
+        return True
+    if value.lower() in ('false', 'no', '0'):
+        return False
+
+    # None/null
+    if value.lower() in ('none', 'null'):
+        return None
+
+    # Integer
+    try:
+        return int(value)
+    except ValueError:
+        pass
+
+    # Float
+    try:
+        return float(value)
+    except ValueError:
+        pass
+
+    # String (default)
+    return value
+
+def train_epoch(model, loader, optimizer, criterion, device):
+    """Train for one epoch."""
+    model.train()
+    total_loss = 0
+    for X_batch, y_batch in loader:
+        X_batch, y_batch = X_batch.to(device), y_batch.to(device)
+
+        optimizer.zero_grad()
+        y_pred = model(X_batch)
+        loss = criterion(y_pred, y_batch)
+        loss.backward()
+        optimizer.step()
+
+        total_loss += loss.item() * X_batch.size(0)
+
+    return total_loss / len(loader.dataset)
+
+def validate(model, loader, criterion, device):
+    """Evaluate on validation set."""
+    model.eval()
+    total_loss = 0
+    with torch.no_grad():
+        for X_batch, y_batch in loader:
+            X_batch, y_batch = X_batch.to(device), y_batch.to(device)
+            y_pred = model(X_batch)
+            loss = criterion(y_pred, y_batch)
+            total_loss += loss.item() * X_batch.size(0)
+
+    return total_loss / len(loader.dataset)
+
+def train_model(config):
+    """Main training function using config dict."""
+    # Setup
+    set_seed(config['seed'])
+    device = get_device(config['device'])
+    print(f"Training {config['task']} on {device}")
+
+    # Create directories
+    save_dir = Path(config['save_dir'])
+    log_dir = Path(config['log_dir']) / config['task']
+    save_dir.mkdir(exist_ok=True)
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    # Load data
+    print("Loading data...")
+    X, y = load_task_data(config['task'], data_dir=Path(config['data_dir']))
+    train_dataset, val_dataset, scalers = prepare_datasets(
+        X, y,
+        val_split=config['val_split'],
+        normalize=config['normalize'],
+        seed=config['seed']
+    )
+
+    train_loader = DataLoader(train_dataset, batch_size=config['batch_size'], shuffle=True)
+    val_loader = DataLoader(val_dataset, batch_size=config['batch_size'], shuffle=False)
+
+    print(f"Training samples: {len(train_dataset):,}, Validation: {len(val_dataset):,}")
+
+    # Create model
+    input_dim = X.shape[1]
+    output_dim = 2 if 'src' not in config['task'] else 1
+    model = SGSModel(input_dim, output_dim, hidden_neurons=config['neurons']).to(device)
+
+    # Print model architecture
+    print_model_architecture(model, input_dim, output_dim, config['neurons'],
+                            style=config['arch_style'])
+
+    # Training setup
+    criterion = nn.MSELoss()
+    optimizer = torch.optim.Adam(model.parameters(), lr=config['learning_rate'])
     writer = SummaryWriter(log_dir=log_dir)
-    print(f"[train] device={device.type} epochs={epochs} batch={batch_size} lr={lr:.1e} "
-          f"patience={patience} clip={clip_grad} normalize={normalize}")
-    best_val, wait = float("inf"), 0
-    best_state = {k: v.clone() for k, v in model.state_dict().items()}
-    hist = {"train": [], "val": []}
 
-    for ep in range(1, epochs+1):
-        model.train(); tr_sum = tr_n = 0.0, 0
-        tr_sum, tr_n = 0.0, 0
-        for xb, yb in train_loader:
-            xb, yb = xb.to(device), yb.to(device)
-            opt.zero_grad(set_to_none=True)
-            loss = crit(model(xb), yb); loss.backward()
-            if clip_grad is not None: nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
-            opt.step(); tr_sum += loss.item()*xb.size(0); tr_n += xb.size(0)
-        tr_loss = tr_sum / max(1, tr_n)
+    # Training loop
+    best_val_loss = float('inf')
+    patience_counter = 0
 
-        model.eval(); va_sum = va_n = 0.0, 0
-        va_sum, va_n = 0.0, 0
-        with torch.no_grad():
-            for xb, yb in val_loader:
-                xb, yb = xb.to(device), yb.to(device)
-                va = crit(model(xb), yb); va_sum += va.item()*xb.size(0); va_n += xb.size(0)
-        val_loss = va_sum / max(1, va_n)
+    print(f"\nStarting training for {config['epochs']} epochs...")
+    for epoch in range(1, config['epochs'] + 1):
+        train_loss = train_epoch(model, train_loader, optimizer, criterion, device)
+        val_loss = validate(model, val_loader, criterion, device)
 
-        hist["train"].append(tr_loss); hist["val"].append(val_loss)
-        writer.add_scalar("loss/train", tr_loss, ep); writer.add_scalar("loss/val", val_loss, ep)
-        improved = val_loss < best_val - 1e-8
-        if improved: best_val, best_state, wait = val_loss, {k:v.clone() for k,v in model.state_dict().items()}, 0
-        else: wait += 1
-        print(f"[{ep:03d}/{epochs}] train={tr_loss:.6e}  val={val_loss:.6e}  best={best_val:.6e}  patience={patience-wait}")
-        if wait >= patience: print("Early stopping."); break
+        # Log metrics
+        writer.add_scalar('Loss/train', train_loss, epoch)
+        writer.add_scalar('Loss/val', val_loss, epoch)
 
-    model.load_state_dict(best_state); writer.close(); return hist
+        # Print progress
+        print(f"Epoch {epoch:3d}/{config['epochs']} | Train Loss: {train_loss:.6f} | Val Loss: {val_loss:.6f}")
 
-def build_model(in_dim:int, out_dim:int, neurons:int) -> nn.Module:
-    return (create_model_2lay_sig_torch if out_dim==2 else create_model_2lay_source_torch)(in_dim, neurons=neurons)
+        # Early stopping
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            patience_counter = 0
+            # Save best model
+            torch.save({
+                'epoch': epoch,
+                'model_state_dict': model.state_dict(),
+                'optimizer_state_dict': optimizer.state_dict(),
+                'val_loss': val_loss,
+                'scalers': scalers,
+                'config': config
+            }, save_dir / f"{config['task']}.pt")
+        else:
+            patience_counter += 1
+            if patience_counter >= config['patience']:
+                print(f"Early stopping at epoch {epoch}")
+                break
 
-def run(cfg: TrainConfig) -> None:
-    set_seed(cfg.seed)
-    device = select_device(cfg.device_force)
-    ensure_dirs(cfg.tb_dir, cfg.save_dir)
+    writer.close()
+    print(f"\nBest validation loss: {best_val_loss:.6f}")
+    print(f"Model saved to: {save_dir}/{config['task']}.pt")
 
-    X, y, in_dim, out_dim = get_task_data(cfg)
-    ds_tr, ds_val, meta = prepare_xy(X, y, cfg=cfg)
-    tr, va = make_loaders(ds_tr, ds_val, batch_size=cfg.batch_size, device=device)
+def main():
+    parser = argparse.ArgumentParser(
+        description='Train SGS models (use config file or command line)'
+    )
 
-    model = build_model(in_dim, out_dim, cfg.neurons).to(device)
-    print(model_info(model, in_dim))
+    # Config file option
+    parser.add_argument('--config', type=str, default=None,
+                       help='Path to configuration file')
 
-    log_dir = cfg.tb_dir / cfg.task
-    hist = train_model(model, tr, va, epochs=cfg.epochs, lr=cfg.lr, patience=cfg.patience,
-                       clip_grad=cfg.clip_grad, log_dir=log_dir, device=device,
-                       batch_size=cfg.batch_size, normalize=cfg.normalize)
+    # Task selection
+    parser.add_argument('--task', type=str,
+                       choices=['fw16_2A', 'fw32_2A', 'fw16_2B', 'fw32_2B', 'src16', 'src32'],
+                       help='Which model to train')
 
-    meta_to_save = dict(meta); meta_to_save.update({"normalized": cfg.normalize, "in_dim": in_dim, "out_dim": out_dim, "neurons": cfg.neurons})
-    save_path = cfg.save_dir / f"{cfg.task}.pt"
-    save_model(model, save_path, meta_to_save)
-    print("Saved:", save_path)
+    # Training hyperparameters
+    parser.add_argument('--epochs', type=int,
+                       help='Number of training epochs')
+    parser.add_argument('--batch-size', type=int,
+                       help='Batch size')
+    parser.add_argument('--learning-rate', '--lr', type=float,
+                       help='Learning rate')
+    parser.add_argument('--neurons', type=int,
+                       help='Hidden layer size')
+    parser.add_argument('--patience', type=int,
+                       help='Early stopping patience')
 
-if __name__ == "__main__":
-    # Change the path below or set to None to use pure defaults
-    CFG_YAML = "config.train.yaml"
-    cfg = cfg_from_yaml(CFG_YAML)
-    run(cfg)
+    # Data options
+    parser.add_argument('--val-split', type=float,
+                       help='Validation split fraction')
+    parser.add_argument('--normalize', action='store_true',
+                       help='Normalize inputs and outputs')
+    parser.add_argument('--seed', type=int,
+                       help='Random seed')
 
+    # Paths
+    parser.add_argument('--data-dir', type=str,
+                       help='Data directory')
+    parser.add_argument('--save-dir', type=str,
+                       help='Save directory')
+    parser.add_argument('--log-dir', type=str,
+                       help='Log directory')
+
+    # Device and visualization
+    parser.add_argument('--device', type=str,
+                       choices=['auto', 'cpu', 'cuda', 'mps'],
+                       help='Device to train on')
+    parser.add_argument('--arch-style', type=str,
+                       choices=['simple', 'detailed', 'ascii'],
+                       help='Model architecture visualization style')
+
+    args = parser.parse_args()
+
+    # Load config from file (or use defaults)
+    config = load_config(args.config)
+
+    # Override with command-line arguments (if provided)
+    arg_dict = vars(args)
+    for key, value in arg_dict.items():
+        if value is not None and key != 'config':
+            # Convert hyphenated keys to underscored
+            config_key = key.replace('-', '_')
+            config[config_key] = value
+
+    # Print final configuration
+    print("\n" + "="*60)
+    print("TRAINING CONFIGURATION".center(60))
+    print("="*60)
+    for key, value in config.items():
+        print(f"  {key:20s}: {value}")
+    print("="*60 + "\n")
+
+    # Train
+    train_model(config)
+
+if __name__ == '__main__':
+    main()

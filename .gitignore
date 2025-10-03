@@ -1,10 +1,48 @@
-.idea/
+# Python
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
+.Python
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
 .venv/
+venv/
+ENV/
+env/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Jupyter
 .ipynb_checkpoints/
-data/*
-!data/raw/.gitkeep
-!data/processed/.gitkeep
+*.ipynb_checkpoints
+
+# Project-specific outputs
+saved_models/*.pt
+saved_models/*.json
+logs/
 artifacts/
-saved_models/
+
+# Data files (large DNS data)
+data/raw/*.dat
+data/processed/*
+!data/processed/.gitkeep
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.log
+*.tmp
+*.bak

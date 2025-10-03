@@ -1,2 +1,0 @@
-# minimal
-__all__ = []
